@@ -1,0 +1,9 @@
+{
+  "id": "thoughtmap",
+  "name": "Thoughtmap",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "A layered thinking canvas. Every thought is a Markdown note; lineage, links, vias and statuses live in note properties.",
+  "author": "You",
+  "isDesktopOnly": false
+}
