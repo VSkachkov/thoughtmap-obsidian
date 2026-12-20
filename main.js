@@ -4,6 +4,7 @@
    sublayer, drawn as a frame inside its parent layer.
    Layer settings: <layer folder>/_layer.md with tm-order, tm-color, tm-frame ("x, y, scale" of the
    frame in the parent layer) and tm-also-in (extra frames: "Other/Layer :: x, y, scale").
+   tm-titles, tm-closed, tm-hide, tm-hide-cards: true (how the layer is drawn, see "frame geometry").
    A tm-also-in on a folder outside the open maps makes it a virtual sublayer there.
    Session notes: <root>/_sessions.md.
    Thought properties: tm-status, tm-reason, tm-parent, tm-x, tm-y, tm-created, tm-touched,
@@ -11,12 +12,18 @@
 const {
   Plugin, ItemView, Modal, SuggestModal, Notice, PluginSettingTab, Setting,
   TFile, TFolder, MarkdownRenderer, Component, normalizePath, debounce, Menu, Scope,
+  setIcon,
 } = require('obsidian');
 
 const VIEW_TYPE = 'thoughtmap';
 // open: folders shown as map tabs (null until first run). last: the layer you were on inside each map.
 // recent: maps closed lately, offered first when opening a folder.
-const DEFAULTS = { root: 'Thoughtmap', layer: null, cams: {}, open: null, last: {}, recent: [] };
+const DEFAULTS = { root: 'Thoughtmap', layer: null, cams: {}, open: null, last: {}, recent: [], sideHidden: false, favorites: [], tool: 'favorites', autoAlign: true,
+  actions: { deep: true, boxes: true, todo: true, skipDone: true, highlight: true, prios: ['high', 'medium', 'low', 'none'] } };
+// Priority of a note: tm-priority high, medium or low; no property = undefined.
+const PRIOS = [{ key: 'high', label: 'High' }, { key: 'medium', label: 'Medium' }, { key: 'low', label: 'Low' }];
+const prioOf = (v) => { const k = String(v == null ? '' : v).trim().toLowerCase(); return PRIOS.some((p) => p.key === k) ? k : null; };
+const prioLabel = (k) => (PRIOS.find((p) => p.key === k) || { label: 'No priority' }).label;
 const DAY = 864e5;
 const STATUSES = [
   { key: 'active', label: 'Active' },
@@ -28,7 +35,7 @@ const STATUSES = [
 const KINDS = ['strong', 'loose', 'wormhole'];
 const KIND_NAMES = { strong: 'Strong', loose: 'Loose', wormhole: 'Wormhole' };
 const FRAME_K = 0.35;          // default scale of a sublayer frame
-const FRAME_PAD = 18, FRAME_HEAD = 26, FRAME_MIN_W = 220, FRAME_MIN_H = 110;
+const FRAME_PAD = 18, FRAME_HEAD = 26, FRAME_MIN_W = 220, FRAME_MIN_H = 110, FRAME_CLOSED_H = 32;
 const MAX_FRAME_DEPTH = 3;      // how many levels of frames are drawn inside each other
 const ZMIN = 0.15, ZMAX = 2.5;
 // Zooming in: a frame that covers the screen (ENTER_COVER) becomes the layer you are on;
@@ -154,6 +161,7 @@ class HelpModal extends Modal {
       ['Tab', 'New child branch'], ['Enter', 'New sibling'], ['Space / F2 / double-click', 'Edit the note on its card'], ['P', 'Place a virtual note on this layer (its file is not moved; right-click the canvas to move one)'],
       ['Shift+Enter', 'New line in a new thought'], ['Esc / Ctrl+Enter', 'Stop editing'],
       ['Arrows', '← parent, → child, ↑↓ siblings'], ['O', 'Open the note in Obsidian'],
+      ['G', 'Open the web link of the note in the browser'], ['Ctrl+C', 'Copy the text of the selected note(s)'], ['Click a web link on a card', 'Opens in the browser; right-click it to copy the address'],
       ['T / Alt+T', 'Capture a tangent (saved as “return to”)'],
       ['1 2 3 4 5', 'Active · parked · return to · dead end · resolved'],
       ['S / L', 'Strong / loose link, then click a target'],
@@ -163,13 +171,18 @@ class HelpModal extends Modal {
       ['Ctrl+O', 'Open a folder as a map (any folder in the vault)'], ['Ctrl+W / middle-click a tab', 'Close a map (nothing is deleted)'],
       ['Ctrl+wheel / + −', 'Zoom; zoom into a frame to enter its sublayer, zoom far out to go up'],
       ['Drag a card', 'Into or out of a frame (or onto a layer tab) to move the note there'],
+      ['Drag a frame', 'By its header, onto another frame: the folder moves in there. Drag it out to move it back up'],
       ['+ Virtual', 'Show a folder from elsewhere as a frame here (dotted); its notes stay in that folder'],
+      ['☆ at the left edge', 'Favorites: notes and layers you come back to. Right-click a note or frame to add it'],
+      ['☑ at the left edge', 'Action items: unchecked checkboxes and “Return to” notes, by priority, on this layer or with its sublayers; highlighted on the map'],
+      ['Right-click → Priority', 'High, medium, low or none (the tm-priority property); also in the side panel'],
       ['Ctrl+K or /', 'Search all layers'],
-      ['F', 'Focus mode'], ['Home', 'Fit everything'], ['+ / −, Ctrl+Wheel', 'Zoom'],
+      ['F', 'Focus mode'], ['B', 'Show or hide the side panel'], ['Home', 'Fit everything'], ['+ / −, Ctrl+Wheel', 'Zoom'],
       ['Wheel / Shift+wheel', 'Move up and down / left and right'], ['Shift+drag', 'Move a whole branch'], ['Del', 'Move the note(s) to trash (children move up)'],
       ['Ctrl+click', 'Add a thought to the selection, or remove it'], ['Ctrl+drag or M', 'Selection box (M toggles the Select tool)'],
       ['Ctrl+A', 'Select every thought on this layer'], ['Right-click', 'Move the selection to a sublayer, or convert it to virtual notes'],
       ['Alt+click', 'Open the note in Obsidian'],
+      ['Right-click → Align', 'Put cards on a grid, none on top of another, close to where they were (Undo for 10 s). New cards are aligned automatically'],
     ];
     const dl = this.contentEl.createEl('dl', { cls: 'tm-help' });
     for (const [k, v] of rows) { dl.createEl('dt', { text: k }); dl.createEl('dd', { text: v }); }
@@ -198,9 +211,12 @@ function mountThoughtmap(view) {
         <button data-act="open" title="Open the selected note (O)">Open note</button>
         <button data-act="session" title="End the session with a next-step note">End session</button>
         <button data-act="help" title="Keys">?</button>
+        <button data-act="side" class="tm-btn-side" title="Show or hide the side panel (B)">Panel</button>
       </div>
     </div>
     <div class="tm-main">
+      <nav class="tm-rail" aria-label="Tools"></nav>
+      <aside class="tm-tool" hidden></aside>
       <div class="tm-viewport" tabindex="0">
         <div class="tm-world">
           <div class="tm-outer" hidden></div>
@@ -261,6 +277,15 @@ function mountThoughtmap(view) {
   let model = { layers: {}, nodes: {}, links: {}, sessions: [] };
   const drafts = new Map();
   const sizes = {};
+  // Positions just saved, by card id: used until Obsidian has read the new values back,
+  // so a rebuild in between never shows a card at its old place.
+  const pendingPos = new Map();
+  function pendingFor(id, x, y, placed) {
+    const pp = pendingPos.get(id);
+    if (!pp) return null;
+    if (Date.now() > pp.until || (pp.unset ? !placed : placed && x === pp.x && y === pp.y)) { pendingPos.delete(id); return null; }
+    return pp;
+  }
   const bodyCache = new Map();
   const mdCache = new Map();
   const mdPending = new Set();
@@ -357,7 +382,9 @@ function mountThoughtmap(view) {
       const mkNode = async (f, layer) => {
           const fm = app.metadataCache.getFileCache(f)?.frontmatter || {};
           const body = await bodyOf(f);
-          const x = Number(fm['tm-x']), y = Number(fm['tm-y']);
+          let x = Number(fm['tm-x']), y = Number(fm['tm-y']);
+          const pp = pendingFor(f.path, x, y, Number.isFinite(x) && Number.isFinite(y));
+          if (pp) { x = pp.unset ? NaN : pp.x; y = pp.unset ? NaN : pp.y; }
           return {
             id: f.path, layer, fm, parent: null,
             x: Number.isFinite(x) ? x : 0, y: Number.isFinite(y) ? y : 0,
@@ -365,6 +392,7 @@ function mountThoughtmap(view) {
             text: body || f.basename, name: f.basename,
             status: STATUSES.some((s) => s.key === fm['tm-status']) ? fm['tm-status'] : 'active',
             reason: fm['tm-reason'] || '',
+            priority: prioOf(fm['tm-priority']),
             created: toTime(fm['tm-created'], f.stat.ctime),
             touched: toTime(fm['tm-touched'], f.stat.mtime),
             tangent: fm['tm-tangent'] === true,
@@ -491,9 +519,12 @@ function mountThoughtmap(view) {
       const src = all[r.path];
       if (!src) continue;
       const id = proxyId(r.layer, r.path);
+      let p = r.p;
+      const pp = pendingFor(id, p && p.x, p && p.y, !!p);
+      if (pp) p = pp.unset ? null : { x: pp.x, y: pp.y };
       m.nodes[id] = {
         ...src, id, ref: r.path, layer: r.layer, virtual: true, home: src.layer,
-        x: r.p ? r.p.x : 0, y: r.p ? r.p.y : 0, placed: !!r.p, parent: null,
+        x: p ? p.x : 0, y: p ? p.y : 0, placed: !!p, parent: null,
       };
       (alias[r.layer] ||= {})[r.path] = id;
       m.placed.add(r.path);
@@ -712,7 +743,7 @@ function mountThoughtmap(view) {
       items.push({ path: f.path, x: at.x + k * 24, y: at.y + k * 60 });
       done.push(f.basename); k++;
     }
-    if (items.length) await writePlacements(layer, items);
+    if (items.length) { await writePlacements(layer, items); alignSoon(items.map((it) => proxyId(layer, it.path))); }
     if (done.length) toast(`${done.length > 1 ? done.length + ' notes' : '“' + done[0] + '”'} placed on ${layerPath(layer)}. The note${done.length > 1 ? 's stay' : ' stays'} where ${done.length > 1 ? 'they are' : 'it is'}.`);
     else if (skipped.length) toast(`Already on ${layerPath(layer)}`);
     refreshSoon();
@@ -745,7 +776,8 @@ function mountThoughtmap(view) {
     // Already here as a virtual note: the real card takes over, so that placement goes away.
     const card = model.nodes[proxyId(layer, f.path)], from = f.path;
     if (card) await writePlacements(layer, [{ path: from, remove: true }]);
-    await moveNotes([{ id: from, x: Math.round(at.x), y: Math.round(at.y) }], layer);
+    const arrived = await moveNotes([{ id: from, x: Math.round(at.x), y: Math.round(at.y) }], layer);
+    if (arrived) alignSoon(arrived);
     // The file could not be moved: put the virtual card back.
     if (card && f.path === from) await writePlacements(layer, [{ path: from, x: card.x, y: card.y }]);
   }
@@ -840,17 +872,29 @@ function mountThoughtmap(view) {
   }
 
   /* ---------- frame geometry ---------- */
+  // Yes/no settings in a layer's _layer.md:
+  //   tm-closed      its frame is a small box with just the name and the number of notes
+  //   tm-hide        its frame is left out when its parent is itself only seen as a frame (the high-level view)
+  //   tm-hide-cards  its own cards are left out when it is seen as a frame; its sublayers stay
+  const flag = (id, key) => !!model.layers[id] && model.layers[id].fm[key] === true;
+  const cardsHidden = (id, depth) => depth > 0 && flag(id, 'tm-hide-cards');
+  const ownCount = (id) => Object.values(model.nodes).filter((n) => n.layer === id).length;
+  const deepCount = (id) => Object.values(model.nodes).filter((n) => isInside(n.layer, id)).length;
+  // Notes left out of a frame by the hide settings.
+  const hiddenCount = (id) => (flag(id, 'tm-hide-cards') ? ownCount(id) : 0) +
+    framesIn(id).filter(({ L }) => flag(L.id, 'tm-hide')).reduce((s, { L }) => s + deepCount(L.id), 0);
   // A frame maps sublayer coordinates c to parent coordinates fr + c * fr.k.
   // Bounds of a layer's content in its own coordinates, when the layer is drawn at frame depth `depth`.
   function contentBox(lid, depth) {
     let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
     for (const n of Object.values(model.nodes)) {
-      if (n.layer !== lid) continue;
+      if (n.layer !== lid || cardsHidden(lid, depth)) continue;
       const p = pos(n), z = size(n.id);
       x1 = Math.min(x1, p.x); y1 = Math.min(y1, p.y); x2 = Math.max(x2, p.x + z.w); y2 = Math.max(y2, p.y + z.h);
     }
     if (depth + 1 <= MAX_FRAME_DEPTH) {
       for (const { L, fr } of framesIn(lid)) {
+        if (depth > 0 && flag(L.id, 'tm-hide')) continue;
         const r = frameRect(L.id, fr, depth + 1);
         x1 = Math.min(x1, r.x); y1 = Math.min(y1, r.y); x2 = Math.max(x2, r.x + r.w); y2 = Math.max(y2, r.y + r.h);
       }
@@ -858,10 +902,12 @@ function mountThoughtmap(view) {
     return x1 === Infinity ? null : { x1, y1, x2, y2 };
   }
   // The frame's box in parent coordinates: its content plus padding and a header.
+  // Depth 0 is the layer we are in (always its full content); from 1 on it is seen as a frame, so the hide settings count.
   function frameRect(cid, fr, depth) {
     const b = contentBox(cid, depth);
-    if (!b) return { x: fr.x, y: fr.y - FRAME_HEAD, w: FRAME_MIN_W, h: FRAME_MIN_H + FRAME_HEAD };
+    if (!b) return { x: fr.x, y: fr.y - FRAME_HEAD, w: FRAME_MIN_W, h: depth > 0 && flag(cid, 'tm-closed') ? FRAME_CLOSED_H : FRAME_MIN_H + FRAME_HEAD };
     const x1 = fr.x + b.x1 * fr.k - FRAME_PAD, y1 = fr.y + b.y1 * fr.k - FRAME_PAD - FRAME_HEAD;
+    if (depth > 0 && flag(cid, 'tm-closed')) return { x: x1, y: y1, w: FRAME_MIN_W, h: FRAME_CLOSED_H };
     const x2 = fr.x + b.x2 * fr.k + FRAME_PAD, y2 = fr.y + b.y2 * fr.k + FRAME_PAD;
     return { x: x1, y: y1, w: Math.max(FRAME_MIN_W, x2 - x1), h: Math.max(FRAME_MIN_H, y2 - y1) };
   }
@@ -883,6 +929,82 @@ function mountThoughtmap(view) {
     return e ? e.M : null;
   }
 
+  // A layer with "tm-titles: true" in its _layer.md shows each card as just the note's title (for lists such as an inbox).
+  const titlesOnly = (n) => !n.draft && !!n.name && !!model.layers[n.layer] && model.layers[n.layer].fm['tm-titles'] === true;
+  const toggleFlag = async (id, key) => {
+    const on = flag(id, key);
+    await writeLayerFm(id, (x) => { if (on) delete x[key]; else x[key] = true; });
+    refreshSoon();
+  };
+
+  /* ---------- web links in notes ---------- */
+  // Web addresses in a note's text: bare ones and [text](url) links, each once.
+  function webLinks(text) {
+    const out = [];
+    for (const m of String(text || '').matchAll(/https?:\/\/[^\s<>()\[\]"'`]+(?:\([^\s<>()]*\)[^\s<>()\[\]"'`]*)*/g)) {
+      const u = m[0].replace(/[.,;:!?*_~]+$/, '');
+      if (!out.includes(u)) out.push(u);
+    }
+    return out;
+  }
+  const shortUrl = (u) => snip(u.replace(/^https?:\/\/(www\.)?/, ''), 48);
+  // Opens in the system browser (Obsidian hands window.open of a web address to it).
+  const openWeb = (u) => window.open(u);
+  async function copyText(text, what) {
+    try { await navigator.clipboard.writeText(text); toast(`Copied ${what}`); }
+    catch (err) { new Notice('Could not copy: ' + err.message); }
+  }
+  // The text of the selected notes, for pasting elsewhere (several notes: separated by a blank line).
+  function copyNotes(ids) {
+    const ns = [...new Set(ids.map(realOf))].map((p) => model.notes && model.notes[p] ? model.notes[p] : model.nodes[p]).filter(Boolean);
+    if (!ns.length) return;
+    copyText(ns.map((n) => n.text).join('\n\n'), ns.length > 1 ? `the text of ${ns.length} notes` : 'the note text');
+  }
+  // Open the web link of a card; with several, a menu to pick one.
+  function openWebOf(id, at) {
+    const n = model.nodes[id], urls = n ? webLinks(n.text) : [];
+    if (!urls.length) { toast('This note has no web link'); return; }
+    if (urls.length === 1) { openWeb(urls[0]); return; }
+    const menu = new Menu();
+    for (const u of urls) menu.addItem((i) => i.setTitle(shortUrl(u)).setIcon('globe').onClick(() => openWeb(u)));
+    menu.showAtPosition(at);
+  }
+
+  /* ---------- checkboxes on cards ---------- */
+  // Line numbers of the checkbox lines in a note's text, outside code blocks.
+  const TASK = /^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[)(.)(\](?:\s|$))/;
+  function taskLines(text) {
+    const out = [];
+    let fence = false;
+    text.split('\n').forEach((l, i) => { if (/^\s*(```|~~~)/.test(l)) fence = !fence; else if (!fence && TASK.test(l)) out.push(i); });
+    return out;
+  }
+  const cardTasks = (el) => [...el.querySelectorAll('input.task-list-item-checkbox')].filter((x) => !x.closest('.internal-embed'));
+  // A title-only card whose note starts with its one checkbox shows that checkbox before the title.
+  function titleHtml(n) {
+    const t = taskLines(n.text);
+    if (t.length !== 1 || t[0] !== 0) return null;
+    const done = n.text.match(TASK)[2] !== ' ';
+    return `<span class="tm-task${done ? ' done' : ''}"><input type="checkbox" class="task-list-item-checkbox"${done ? ' checked' : ''}> ${esc(n.name)}</span>`;
+  }
+  async function toggleTask(box) {
+    const el = box.closest('.tm-node'), n = model.nodes[el.dataset.id];
+    const f = n && fileOf(realOf(n.id));
+    if (!(f instanceof TFile)) return;
+    const boxes = cardTasks(el), i = boxes.indexOf(box);
+    let ok = false;
+    await app.vault.process(f, (data) => {
+      const { body } = splitBody(data), head = data.slice(0, data.length - body.length), lines = body.split('\n');
+      const at = taskLines(body);
+      if (i < 0 || at.length !== boxes.length) return data;
+      ok = true;
+      lines[at[i]] = lines[at[i]].replace(TASK, (m, a, c, z) => a + (c === ' ' ? 'x' : ' ') + z);
+      return head + lines.join('\n');
+    });
+    if (!ok) toast('This checkbox could not be matched to a line. Open the note to tick it.');
+    refreshSoon();
+  }
+
   /* ---------- markdown rendering, cached ---------- */
   function mdHtml(n) {
     if (n.draft) return null;
@@ -894,6 +1016,8 @@ function mountThoughtmap(view) {
       const text = n.text;
       MarkdownRenderer.render(app, text, div, n.id, mdComp).then(() => {
         mdPending.delete(n.id);
+        // The tick is a property, which innerHTML leaves out.
+        for (const x of div.querySelectorAll('input.task-list-item-checkbox')) if (x.checked) x.setAttribute('checked', '');
         mdCache.set(n.id, { text, html: div.innerHTML });
         scheduleRender();
       }).catch(() => mdPending.delete(n.id));
@@ -919,7 +1043,65 @@ function mountThoughtmap(view) {
     viewport.style.backgroundSize = `${g}px ${g}px`;
     viewport.style.backgroundPosition = `${c.x}px ${c.y}px`;
     plugin.saveSoon();
+    if (shown.cam !== c) Object.assign(shown, { cam: c, x: c.x, y: c.y, z: c.z });
+    else if (shown.x !== c.x || shown.y !== c.y || shown.z !== c.z) { Object.assign(shown, { x: c.x, y: c.y, z: c.z }); markMoving(); }
     scheduleContext();
+  }
+  // While the camera moves, the graphics card moves the map as one picture and the side panel waits.
+  // Once it rests, the map is drawn sharply again.
+  const shown = { cam: null, x: 0, y: 0, z: 0 };
+  let restTimer = 0;
+  function markMoving() {
+    if (restTimer) clearTimeout(restTimer); else world.classList.add('tm-moving');
+    restTimer = setTimeout(() => { restTimer = 0; world.classList.remove('tm-moving'); scheduleContext(); }, 140);
+  }
+  // Mouse wheel steps glide: what is still to go is spread over the next frames (about 0.15 s).
+  const GLIDE_MS = 45;
+  const glide = { raf: 0, t: 0, dx: 0, dy: 0, zoom: 0, px: 0, py: 0, cam: null, x: 0, y: 0, z: 0 };
+  function stopGlide() {
+    cancelAnimationFrame(glide.raf);
+    Object.assign(glide, { raf: 0, dx: 0, dy: 0, zoom: 0 });
+  }
+  function holdCam() { const c = ui.cam; Object.assign(glide, { cam: c, x: c.x, y: c.y, z: c.z }); }
+  function glideBy(dx, dy, zoom, px, py) {
+    glide.dx += dx; glide.dy += dy; glide.zoom += zoom;
+    if (zoom) { glide.px = px; glide.py = py; }
+    if (glide.raf) return;
+    holdCam();
+    glide.t = performance.now() - 8;
+    glide.raf = requestAnimationFrame(glideStep);
+  }
+  function glideStep(t) {
+    glide.raf = 0;
+    const c = ui.cam;
+    // Something else moved the camera (another layer, a jump, a drag): let it.
+    if (!c || c !== glide.cam || c.x !== glide.x || c.y !== glide.y || c.z !== glide.z) { stopGlide(); return; }
+    const dt = Math.min(50, Math.max(1, t - glide.t));
+    glide.t = t;
+    const last = Math.abs(glide.dx) < 0.5 && Math.abs(glide.dy) < 0.5 && Math.abs(glide.zoom) < 0.002;
+    const part = last ? 1 : 1 - Math.exp(-dt / GLIDE_MS);
+    const dx = glide.dx * part, dy = glide.dy * part, dz = glide.zoom * part;
+    glide.dx -= dx; glide.dy -= dy; glide.zoom -= dz;
+    if (dx || dy) { c.x += dx; c.y += dy; if (!dz) applyCam(); }
+    if (dz) {
+      const z0 = c.z, f = Math.exp(dz);
+      zoomAt(f, glide.px, glide.py);
+      if (ui.cam !== c) { stopGlide(); return; } // entered or left a layer
+      // At the zoom limit: only a new wheel step goes on into (or out of) the layer.
+      if (Math.abs(c.z / z0 - f) > 1e-6) glide.zoom = 0;
+    }
+    if (last) { stopGlide(); return; }
+    holdCam();
+    glide.raf = requestAnimationFrame(glideStep);
+  }
+  // A mouse wheel sends big separate steps; a touchpad sends a stream of small ones, which follow the fingers directly.
+  let lastFine = -1e9;
+  function isWheelStep(e, d) {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
+    const wd = e.wheelDeltaY || e.wheelDeltaX || 0;
+    if (e.deltaMode === 1 || Math.abs(d) >= 50 || (wd && wd % 120 === 0)) return performance.now() - lastFine > 250;
+    lastFine = performance.now();
+    return false;
   }
   function toWorld(cx, cy) {
     const r = viewport.getBoundingClientRect();
@@ -1146,12 +1328,13 @@ function mountThoughtmap(view) {
         });
     }).open();
   }
-  async function addSublayer(pid = ui.layer) {
+  async function addSublayer(pid = ui.layer, at = null) {
     if (!model.layers[pid]) return;
     const name = await ask(`New sublayer inside “${layerName(pid)}” (it becomes a subfolder)`, '', 'e.g. AI safety');
     if (!name || !name.trim()) return;
     let frame = null;
-    if (pid === ui.layer) { const c = viewCenter(); frame = { x: Math.round(c.x), y: Math.round(c.y), k: FRAME_K }; }
+    if (at) frame = { x: at.x, y: at.y + FRAME_HEAD, k: FRAME_K }; // the new frame's corner goes to `at`
+    else if (pid === ui.layer) { const c = viewCenter(); frame = { x: Math.round(c.x), y: Math.round(c.y), k: FRAME_K }; }
     await createLayer(name, undefined, pid, frame);
     render();
     toast('Sublayer created. Drag cards into its frame; zoom into the frame to enter it.');
@@ -1238,7 +1421,12 @@ function mountThoughtmap(view) {
     if (!L) return;
     const menu = new Menu();
     if (id !== ui.layer) menu.addItem((i) => i.setTitle('Open layer').setIcon('log-in').onClick(() => switchLayer(id)));
+    favItem(menu, [id]);
     menu.addItem((i) => i.setTitle('Rename…').setIcon('pencil').onClick(() => renameLayer(id)));
+    menu.addItem((i) => i.setTitle('Show only note titles').setIcon('heading').setChecked(flag(id, 'tm-titles')).onClick(() => toggleFlag(id, 'tm-titles')));
+    menu.addItem((i) => i.setTitle('Show as a closed box (name and count)').setIcon('square').setChecked(flag(id, 'tm-closed')).onClick(() => toggleFlag(id, 'tm-closed')));
+    menu.addItem((i) => i.setTitle('Hide on the high-level view').setIcon('eye-off').setChecked(flag(id, 'tm-hide')).onClick(() => toggleFlag(id, 'tm-hide')));
+    menu.addItem((i) => i.setTitle('Hide its loose cards on the high-level view').setIcon('eye-off').setChecked(flag(id, 'tm-hide-cards')).onClick(() => toggleFlag(id, 'tm-hide-cards')));
     menu.addItem((i) => i.setTitle('New sublayer inside…').setIcon('folder-plus').onClick(() => addSublayer(id)));
     menu.addItem((i) => i.setTitle('Add a virtual sublayer (a folder from elsewhere)…').setIcon('folder-symlink').onClick(() => pickVirtualSublayer(id)));
     menu.addItem((i) => i.setTitle('Also show inside another layer…').setIcon('link').onClick(() => pickAlsoIn(id)));
@@ -1258,6 +1446,233 @@ function mountThoughtmap(view) {
     menu.showAtMouseEvent(evt);
   }
 
+  /* ---------- side panel ---------- */
+  function applySide() {
+    $('.tm-side').hidden = !!S.sideHidden;
+    $('.tm-btn-side').classList.toggle('is-on', !S.sideHidden);
+  }
+  function toggleSide() {
+    S.sideHidden = !S.sideHidden;
+    plugin.saveSoon();
+    applySide();
+    render();
+    if (!ui.editing) viewport.focus();
+  }
+  applySide();
+
+  /* ---------- tool panels: the icon strip at the left edge ---------- */
+  // To add a tool: one more entry here. html() draws its panel, click(e) and menu(e) handle the mouse in it.
+  const TOOLS = [
+    { id: 'favorites', name: 'Favorites', icon: 'star', html: favoritesHTML, click: favoritesClick, menu: favoritesMenu },
+    { id: 'actions', name: 'Action items', icon: 'list-checks', html: actionsHTML, click: actionsClick, menu: actionsMenu },
+  ];
+  const toolEl = $('.tm-tool'), railEl = $('.tm-rail');
+  for (const t of TOOLS) {
+    const b = railEl.createEl('button', { cls: 'clickable-icon', attr: { 'data-tool': t.id } });
+    setIcon(b, t.icon);
+  }
+  let toolHtml = null;
+  function renderTool() {
+    const t = TOOLS.find((x) => x.id === S.tool);
+    for (const b of railEl.children) {
+      const x = TOOLS.find((y) => y.id === b.dataset.tool), on = x === t;
+      b.classList.toggle('is-on', on);
+      b.setAttribute('aria-expanded', String(on));
+      b.setAttribute('aria-label', (on ? 'Hide ' : 'Show ') + x.name);
+    }
+    toolEl.hidden = !t;
+    const h = t ? `<div class="tm-tool-head"><span>${esc(t.name)}</span><button class="clickable-icon" data-tool-close aria-label="Collapse">«</button></div><div class="tm-tool-body">${t.html()}</div>` : '';
+    if (h === toolHtml) return;
+    const top = toolEl.lastElementChild ? toolEl.lastElementChild.scrollTop : 0;
+    toolEl.innerHTML = toolHtml = h;
+    if (toolEl.lastElementChild) toolEl.lastElementChild.scrollTop = top;
+  }
+  function toggleTool(id) {
+    S.tool = S.tool === id ? null : id;
+    if (S.tool) S.lastTool = S.tool;
+    plugin.saveSoon();
+    renderTool();
+    render();
+  }
+  railEl.addEventListener('click', (e) => { const b = e.target.closest('[data-tool]'); if (b) toggleTool(b.dataset.tool); });
+  toolEl.addEventListener('click', (e) => {
+    if (e.target.closest('[data-tool-close]')) { toggleTool(S.tool); return; }
+    const t = TOOLS.find((x) => x.id === S.tool);
+    if (t) t.click(e);
+  });
+  toolEl.addEventListener('contextmenu', (e) => {
+    const t = TOOLS.find((x) => x.id === S.tool);
+    if (t && t.menu) t.menu(e);
+  });
+
+  /* ---------- action items ---------- */
+  // An action item: a note with an unchecked checkbox, or one marked "Return to", filtered by priority,
+  // on this layer or also on its sublayers (the frames inside it, virtual ones too).
+  let actSet = null, actList = [], actCounts = {};
+  const actUid = Math.random().toString(36).slice(2, 8);
+  const A = () => {
+    const d = DEFAULTS.actions;
+    if (!S.actions || typeof S.actions !== 'object') S.actions = {};
+    for (const k of Object.keys(d)) if (S.actions[k] === undefined) S.actions[k] = Array.isArray(d[k]) ? [...d[k]] : d[k];
+    return S.actions;
+  };
+  const openBoxes = (text) => taskLines(text || '').filter((i) => (text.split('\n')[i].match(TASK) || [])[2] === ' ').length;
+  // Layers below lid, through its frames.
+  function subtree(lid, out = new Set()) {
+    if (out.has(lid)) return out;
+    out.add(lid);
+    for (const { L } of framesIn(lid)) subtree(L.id, out);
+    return out;
+  }
+  function whyAction(n, a) {
+    const why = [];
+    if (a.boxes) { const k = openBoxes(n.text); if (k) why.push(k > 1 ? `${k} open checkboxes` : 'open checkbox'); }
+    if (a.todo && n.status === 'todo') why.push('Return to');
+    return why;
+  }
+  function computeActions() {
+    actSet = null; actList = []; actCounts = {};
+    if (S.tool !== 'actions' || !ui.layer || !model.layers[ui.layer]) return;
+    const a = A(), layers = a.deep ? subtree(ui.layer) : new Set([ui.layer]);
+    const hits = [];
+    for (const n of Object.values(model.nodes)) {
+      if (n.draft || !layers.has(n.layer)) continue;
+      if (a.skipDone && (n.status === 'dead' || n.status === 'resolved')) continue;
+      if (!a.prios.includes(n.priority || 'none')) continue;
+      const why = whyAction(n, a);
+      if (why.length) hits.push({ n, why });
+    }
+    actList = uniqNotes(hits.map((h) => h.n)).map((n) => hits.find((h) => h.n === n));
+    const rank = (p) => ['high', 'medium', 'low'].indexOf(p) + 1 || 4;
+    actList.sort((x, y) => rank(x.n.priority) - rank(y.n.priority) || (y.n.status === 'todo') - (x.n.status === 'todo') || y.n.touched - x.n.touched);
+    if (a.highlight) actSet = new Set(hits.map((h) => h.n.id));
+    for (const h of hits) actCounts[h.n.layer] = (actCounts[h.n.layer] || 0) + 1;
+  }
+  const actIn = (lid) => [...subtree(lid)].reduce((s, l) => s + (actCounts[l] || 0), 0);
+  function actionsHTML() {
+    if (!ui.layer) return '<div class="tm-empty-note">Open a map first.</div>';
+    const a = A();
+    const chk = (k, label) => `<label><input type="checkbox" data-act-opt="${k}"${a[k] ? ' checked' : ''}> ${label}</label>`;
+    let h = `<div class="tm-act-opts">
+      <div class="tm-act-h">Where</div>
+      <label><input type="radio" name="tm-act-deep-${actUid}" data-act-deep="0"${a.deep ? '' : ' checked'}> This layer only</label>
+      <label><input type="radio" name="tm-act-deep-${actUid}" data-act-deep="1"${a.deep ? ' checked' : ''}> This layer and its sublayers</label>
+      <div class="tm-act-h">Counts as an action item</div>
+      ${chk('boxes', 'Has an unchecked checkbox')}
+      ${chk('todo', 'Marked “Return to”')}
+      <div class="tm-act-h">Priority</div>
+      <div class="tm-act-prios">${[...PRIOS, { key: 'none', label: 'Undefined' }].map((p) =>
+        `<label class="tm-act-chip"><input type="checkbox" data-act-prio="${p.key}"${a.prios.includes(p.key) ? ' checked' : ''}><span class="dot pd-${p.key}"></span>${p.label}</label>`).join('')}</div>
+      <div class="tm-act-h">Show</div>
+      ${chk('skipDone', 'Leave out dead ends and resolved notes')}
+      ${chk('highlight', 'Highlight on the map (others fade)')}
+    </div>`;
+    if (!a.boxes && !a.todo) return h + '<div class="tm-empty-note">Tick at least one kind of action item.</div>';
+    h += `<div class="tm-act-sum">${actList.length ? `${actList.length} action item${actList.length > 1 ? 's' : ''}` : 'No action items here'}</div>`;
+    let group = null;
+    for (const { n, why } of actList) {
+      const g = n.priority || 'none';
+      if (g !== group) { group = g; h += `<div class="tm-act-group"><span class="dot pd-${g}"></span>${g === 'none' ? 'Undefined priority' : prioLabel(g)}</div>`; }
+      const where = n.layer !== ui.layer ? layerName(n.layer) + ' · ' : '';
+      h += `<div class="tm-fav tm-act-item${n.id === ui.sel ? ' on' : ''}" data-act-go="${esc(n.id)}" title="${esc(realOf(n.id))}"><span class="sdot sd-${n.status}"></span><span class="lt">${esc(snip(n.name || n.text, 60))}<span class="from">${esc(where + why.join(' · '))}</span></span></div>`;
+    }
+    return h;
+  }
+  function actionsClick(e) {
+    const a = A(), t = e.target;
+    if (t.matches('input[data-act-opt]')) a[t.dataset.actOpt] = t.checked;
+    else if (t.matches('input[data-act-deep]')) a.deep = t.dataset.actDeep === '1';
+    else if (t.matches('input[data-act-prio]')) {
+      a.prios = a.prios.filter((p) => p !== t.dataset.actPrio);
+      if (t.checked) a.prios.push(t.dataset.actPrio);
+    } else {
+      const it = t.closest('[data-act-go]');
+      if (it) goTo(it.dataset.actGo);
+      return;
+    }
+    plugin.saveSoon();
+    render();
+  }
+  function actionsMenu(e) {
+    const it = e.target.closest('[data-act-go]');
+    if (!it) return;
+    e.preventDefault();
+    prioMenu([it.dataset.actGo], e);
+  }
+
+  /* ---------- favorites ---------- */
+  // Kept in the plugin's settings as { path, map }: a note or a layer's folder, and the map it was on.
+  const favs = () => (Array.isArray(S.favorites) ? S.favorites : (S.favorites = []));
+  const isFav = (p) => favs().some((f) => f.path === p);
+  const notePath = (n) => (n.virtual ? n.ref : n.id);
+  function setFav(paths, on) {
+    S.favorites = favs().filter((f) => !paths.includes(f.path) || (on && fileOf(f.path)));
+    if (on) for (const path of paths) if (!isFav(path)) S.favorites.push({ path, map: mapFor(ui.layer) || null });
+    plugin.saveSoon();
+    renderTool();
+  }
+  function favItem(menu, paths) {
+    if (!paths.length) return;
+    const on = paths.every(isFav);
+    menu.addItem((i) => i.setTitle(on ? 'Remove from favorites' : 'Add to favorites').setIcon(on ? 'star-off' : 'star').onClick(() => setFav(paths, !on)));
+  }
+  const favCard = (path) => { const id = cardFor(path); return id ? model.nodes[id] : null; };
+  function favoritesHTML() {
+    const L = ui.layer && model.layers[ui.layer], n = ui.sel && model.nodes[ui.sel];
+    const add = (p, what) => (isFav(p) ? '' : `<button class="tm-fav-add" data-fav-add="${esc(p)}">☆ Add ${what}</button>`);
+    let h = (L ? add(L.id, `layer “${esc(snip(L.name, 24))}”`) : '') + (n && !n.draft ? add(notePath(n), 'selected note') : '');
+    const list = favs().map((f) => ({ ...f, file: fileOf(f.path) })).filter((f) => f.file);
+    if (!list.length) return h + '<div class="tm-empty-note">Nothing here yet. Add this layer above, or right-click a note or a frame and choose “Add to favorites”.</div>';
+    for (const { path, file } of list) {
+      const dir = file instanceof TFolder, node = dir ? null : favCard(path);
+      const on = dir ? path === ui.layer : n && notePath(n) === path;
+      const mark = dir ? `<span class="swatch" style="background:${model.layers[path] ? layerColor(path) : 'var(--tm-muted)'}"></span>` : `<span class="sdot sd-${node ? node.status : 'parked'}"></span>`;
+      const from = file.parent && file.parent.path !== '/' ? file.parent.path : 'vault root';
+      h += `<div class="tm-fav${on ? ' on' : ''}" data-fav="${esc(path)}" title="${esc(path)}">${mark}<span class="lt">${esc(dir ? file.name : file.basename)}<span class="from">${dir ? 'Layer' : 'Note'} · ${esc(from)}</span></span><button class="clickable-icon" data-fav-x="${esc(path)}" aria-label="Remove from favorites">×</button></div>`;
+    }
+    return h;
+  }
+  function favoritesClick(e) {
+    const a = e.target.closest('[data-fav-add]');
+    if (a) { setFav([a.dataset.favAdd], true); return; }
+    const x = e.target.closest('[data-fav-x]');
+    if (x) { setFav([x.dataset.favX], false); return; }
+    const f = e.target.closest('[data-fav]');
+    if (f) openFav(f.dataset.fav);
+  }
+  function favoritesMenu(e) {
+    const el = e.target.closest('[data-fav]');
+    if (!el) return;
+    e.preventDefault();
+    const path = el.dataset.fav, list = favs();
+    const shown = list.filter((f) => fileOf(f.path)), i = shown.findIndex((f) => f.path === path);
+    const swap = (j) => {
+      const a = list.indexOf(shown[i]), b = list.indexOf(shown[j]);
+      [list[a], list[b]] = [list[b], list[a]];
+      plugin.saveSoon();
+      renderTool();
+    };
+    const menu = new Menu();
+    if (i > 0) menu.addItem((m) => m.setTitle('Move up').setIcon('arrow-up').onClick(() => swap(i - 1)));
+    if (i < shown.length - 1) menu.addItem((m) => m.setTitle('Move down').setIcon('arrow-down').onClick(() => swap(i + 1)));
+    favItem(menu, [path]);
+    menu.showAtMouseEvent(e);
+  }
+  // Go to a favorite. If it is on no open map, open the map it was added from, or else its own folder.
+  async function openFav(path) {
+    const file = fileOf(path), f = favs().find((x) => x.path === path);
+    if (!file) return;
+    if (ui.editing) await commitEdit();
+    const dir = file instanceof TFolder;
+    const there = () => (dir ? model.layers[path] : favCard(path));
+    if (!there() && f && f.map && fileOf(f.map)) await openFolder(f.map);
+    if (!there()) await openFolder(dir ? path : file.parent.path);
+    if (!there()) { if (!dir) app.workspace.openLinkText(path, '', 'split'); return; }
+    if (dir) { if (ui.layer !== path) await switchLayer(path); }
+    else goTo(there().id);
+    viewport.focus();
+  }
+
   /* ---------- rendering ---------- */
   function render() {
     if (ui.editing || !ui.cam) {
@@ -1270,12 +1685,15 @@ function mountThoughtmap(view) {
     if (ui.multi.size === 1 && !ui.sel) ui.sel = [...ui.multi][0];
     if (ui.multi.size < 2) ui.multi.clear();
     if (ui.selLink && !model.links[ui.selLink]) ui.selLink = null;
+    computeActions();
     renderNodes();
+    if (alignQueue.size) setTimeout(runAlignQueue, 0);
     renderOuter();
     renderFrames();
     renderEdges();
     renderInspector();
     renderPanel();
+    renderTool();
     renderCrumbs();
     renderLayers();
     applyCam();
@@ -1334,11 +1752,15 @@ function mountThoughtmap(view) {
       if (n.status === 'todo' && days > 7) cls.push('stale');
       if (!n.placed && !n.draft) cls.push('unplaced');
       if (n.virtual) cls.push('virtual');
+      if (actSet) cls.push(actSet.has(n.id) ? 'act' : 'act-off');
+      if (n.priority) cls.push('p-' + n.priority);
       html += `<div class="${cls.join(' ')}" data-id="${esc(n.id)}" style="${style}">`;
+      if (n.priority) html += prioBadge(n);
       if (n.virtual) html += `<span class="tm-home" title="Placed here. The note lives in ${esc(homeOf(n))}">↗ ${esc(snip(homeOf(n), 28))}</span>`;
       if (n.status === 'todo') html += `<span class="tm-age" title="Waiting since ${fmt(n.touched)}">↩ ${ago(n.touched)}</span>`;
-      const md = mdHtml(n);
-      html += `<div class="tm-text${md ? ' md' : ''}"${n.h ? ` style="max-height:${n.h}px"` : ''}>${md || esc(n.text)}</div>`;
+      const only = titlesOnly(n), md = only ? titleHtml(n) : mdHtml(n);
+      if (only && webLinks(n.text).length) html += `<span class="tm-web" title="Open the web link in the browser">🌐</span>`;
+      html += `<div class="tm-text${md ? ' md' : ''}"${n.h ? ` style="max-height:${n.h}px"` : ''}>${md || esc(only ? n.name : n.text)}</div>`;
       if (!n.draft) html += '<span class="tm-card-resize" title="Drag to resize the card"></span>';
       if (n.status === 'dead' && n.reason) html += `<div class="tm-reason">✕ ${esc(n.reason)}</div>`;
       if (vias[n.id]) {
@@ -1365,10 +1787,12 @@ function mountThoughtmap(view) {
       const cls = ['tm-node', 'mini', 's-' + n.status];
       if (n.virtual) cls.push('virtual');
       if (n.status === 'todo' && (Date.now() - n.touched) / DAY > 7) cls.push('stale');
-      const md = mdHtml(n);
-      h += `<div class="${cls.join(' ')}" data-id="${esc(n.id)}" style="left:${p.x}px;top:${p.y}px;${cardSize(n)}">` +
+      if (actSet) cls.push(actSet.has(n.id) ? 'act' : 'act-off');
+      if (n.priority) cls.push('p-' + n.priority);
+      const only = titlesOnly(n), md = only ? titleHtml(n) : mdHtml(n);
+      h += `<div class="${cls.join(' ')}" data-id="${esc(n.id)}" style="left:${p.x}px;top:${p.y}px;${cardSize(n)}">` + (n.priority ? prioBadge(n) : '') +
         (n.status === 'todo' ? `<span class="tm-age">↩ ${ago(n.touched)}</span>` : '') +
-        `<div class="tm-text${md ? ' md' : ''}"${n.h ? ` style="max-height:${n.h}px"` : ''}>${md || esc(n.text)}</div></div>`;
+        `<div class="tm-text${md ? ' md' : ''}"${n.h ? ` style="max-height:${n.h}px"` : ''}>${md || esc(only ? n.name : n.text)}</div></div>`;
     }
     return h;
   }
@@ -1387,16 +1811,18 @@ function mountThoughtmap(view) {
           `<div class="tm-frame-head"><span class="swatch"></span><span class="fn">${esc(L.name)}</span>${fr.linked ? homeTag(L.id) : ''}</div><div class="tm-frame-inner"></div></div>`;
         continue;
       }
-      const count = Object.values(model.nodes).filter((n) => n.layer === L.id).length;
-      const subs = framesIn(L.id).length;
-      h += `<div class="tm-frame${fr.linked ? ' linked' : ''}" data-frame="${esc(L.id)}" data-in="${esc(lid)}" style="--c:${layerColor(L.id)}">` +
+      if (depth > 0 && flag(L.id, 'tm-hide')) continue;
+      const closed = flag(L.id, 'tm-closed'), count = closed ? deepCount(L.id) : ownCount(L.id);
+      const subs = framesIn(L.id).length, hid = closed ? 0 : hiddenCount(L.id);
+      h += `<div class="tm-frame${fr.linked ? ' linked' : ''}${closed ? ' closed' : ''}" data-frame="${esc(L.id)}" data-in="${esc(lid)}" style="--c:${layerColor(L.id)}">` +
         `<div class="tm-frame-head" title="${esc(fr.linked ? `Virtual sublayer: the folder ${L.id}` : layerPath(L.id))} · drag to move · double-click to enter · right-click for more">` +
         `<span class="swatch"></span><span class="fn">${esc(L.name)}</span>${fr.linked ? homeTag(L.id) : ''}` +
-        `<span class="cnt">${count}${subs ? ` · ${subs} sub` : ''}</span></div>` +
+        (actSet && actIn(L.id) ? `<span class="tm-act-cnt" title="Action items in this sublayer and below">☐ ${actIn(L.id)}</span>` : '') +
+        `<span class="cnt"${hid ? ' title="Open this layer to see them"' : ''}>${hid ? `${hid} hidden` : `${count}${subs && !closed ? ` · ${subs} sub` : ''}`}</span></div>` +
         `<div class="tm-frame-inner"><svg class="tm-edges" width="1" height="1" data-l="${esc(L.id)}"><g></g></svg>` +
-        miniCardsHTML(L.id) + framesHTML(L.id, depth + 1) + '</div>' +
-        (count ? '' : '<div class="tm-frame-empty">Drag cards here</div>') +
-        '<div class="tm-frame-corner" title="Drag to scale the frame"></div></div>';
+        (closed ? '' : (cardsHidden(L.id, depth + 1) ? '' : miniCardsHTML(L.id)) + framesHTML(L.id, depth + 1)) + '</div>' +
+        (count || subs || closed ? '' : '<div class="tm-frame-empty">Drag cards here</div>') +
+        (closed ? '' : '<div class="tm-frame-corner" title="Drag to scale the frame"></div>') + '</div>';
     }
     return h;
   }
@@ -1405,14 +1831,14 @@ function mountThoughtmap(view) {
     for (const el of container.querySelectorAll(':scope > .tm-frame')) {
       const L = model.layers[el.dataset.frame], fr = L && L.frames[lid];
       if (!fr) continue;
-      const r = frameRect(L.id, fr, depth + 1);
+      const r = frameRect(L.id, fr, el.classList.contains('here') ? 0 : depth + 1);
       el.style.left = r.x + 'px'; el.style.top = r.y + 'px';
       el.style.width = r.w + 'px'; el.style.height = r.h + 'px';
       const inner = el.querySelector(':scope > .tm-frame-inner');
       inner.style.transform = `translate(${fr.x - r.x}px, ${fr.y - r.y}px) scale(${fr.k})`;
       const MC = { fx: M.fx + fr.x * M.k, fy: M.fy + fr.y * M.k, k: M.k * fr.k };
       out.push({
-        layer: L.id, parent: lid, depth: depth + 1, el, M: MC, chain: [...chain, lid], linked: fr.linked,
+        layer: L.id, parent: lid, depth: depth + 1, el, M: MC, chain: [...chain, lid], linked: fr.linked, bare: flag(L.id, 'tm-closed') || cardsHidden(L.id, depth + 1),
         rect: { x: M.fx + r.x * M.k, y: M.fy + r.y * M.k, w: r.w * M.k, h: r.h * M.k },
       });
       layoutFrames(inner, L.id, depth + 1, MC, [...chain, lid], out);
@@ -1435,15 +1861,21 @@ function mountThoughtmap(view) {
       miniCardsHTML(pid) + framesHTML(pid, 0, ui.layer) + '</div>';
     const inner = outerEl.firstElementChild;
     for (const el of inner.querySelectorAll('.tm-node')) sizes[el.dataset.id] = { w: el.offsetWidth, h: el.offsetHeight };
-    for (const svg of inner.querySelectorAll('svg[data-l]')) svg.firstElementChild.innerHTML = edgesHTML(svg.dataset.l, false);
+    for (const svg of inner.querySelectorAll('svg[data-l]')) if (svg.dataset.l === pid || (!flag(svg.dataset.l, 'tm-closed') && !cardsHidden(svg.dataset.l, 1))) svg.firstElementChild.innerHTML = edgesHTML(svg.dataset.l, false);
     layoutFrames(inner, pid, 0, M, [], []);
-    const r = frameRect(ui.layer, fr, 1);
+    const r = frameRect(ui.layer, fr, 0);
+    // In here the layer shows everything, so it can be larger than its frame on the level above: leave out neighbours it would cover.
+    for (const el of inner.children) {
+      if (el.matches('.here, svg')) continue;
+      const x = el.offsetLeft, y = el.offsetTop;
+      if (x < r.x + r.w && r.x < x + el.offsetWidth && y < r.y + r.h && r.y < y + el.offsetHeight) el.style.visibility = 'hidden';
+    }
     outer = { layer: pid, M, rect: { x: M.fx + r.x * M.k, y: M.fy + r.y * M.k, w: r.w * M.k, h: r.h * M.k } };
   }
   function renderFrames() {
     framesEl.innerHTML = ui.layer ? framesHTML(ui.layer, 0) : '';
     for (const el of framesEl.querySelectorAll('.tm-node')) sizes[el.dataset.id] = { w: el.offsetWidth, h: el.offsetHeight };
-    for (const svg of framesEl.querySelectorAll('svg[data-l]')) svg.firstElementChild.innerHTML = edgesHTML(svg.dataset.l, false);
+    for (const svg of framesEl.querySelectorAll('svg[data-l]')) if (!flag(svg.dataset.l, 'tm-closed') && !cardsHidden(svg.dataset.l, 1)) svg.firstElementChild.innerHTML = edgesHTML(svg.dataset.l, false);
     layoutAll();
   }
 
@@ -1468,6 +1900,7 @@ function mountThoughtmap(view) {
   }
   // Lines between cards that are on screen but on different layers (a layer and its frames).
   function crossEdgesHTML() {
+    const drawn = (n) => !!mapOf(n.layer) && (n.layer === ui.layer || !(frameEntries.find((x) => x.layer === n.layer) || {}).bare);
     const wc = (n) => {
       const M = mapOf(n.layer), c = center(n);
       return { x: M.fx + c.x * M.k, y: M.fy + c.y * M.k, w: c.w * M.k, h: c.h * M.k };
@@ -1475,12 +1908,12 @@ function mountThoughtmap(view) {
     let h = '';
     for (const n of Object.values(model.nodes)) {
       const p = n.parent && model.nodes[n.parent];
-      if (!p || p.layer === n.layer || !mapOf(n.layer) || !mapOf(p.layer)) continue;
+      if (!p || p.layer === n.layer || !drawn(n) || !drawn(p)) continue;
       h += `<path class="tm-edge lineage cross" d="${lineagePath(wc(p), wc(n))}"/>`;
     }
     for (const l of Object.values(model.links)) {
       const a = model.nodes[l.from], b = model.nodes[l.to];
-      if (!a || !b || a.layer === b.layer || !mapOf(a.layer) || !mapOf(b.layer)) continue;
+      if (!a || !b || a.layer === b.layer || !drawn(a) || !drawn(b)) continue;
       const p1 = wc(a), p2 = wc(b);
       const s = edgePoint(p1, p2.x, p2.y), t = edgePoint(p2, p1.x, p1.y);
       h += `<path class="tm-edge cross-link" d="M${s.x},${s.y} L${t.x},${t.y}"/>`;
@@ -1570,6 +2003,12 @@ function mountThoughtmap(view) {
       `<button data-status="${st.key}" class="${n.status === st.key ? 'on' : ''}" title="Key ${i + 1}"><span class="dot sd-${st.key}"></span>${st.label}</button>`
     ).join('') + '</div>';
   }
+  // Priority buttons in the side panel (current: a key, null = none, undefined = mixed selection).
+  function prioButtons(cur) {
+    return '<div class="tm-statuses tm-prios"><span class="tm-prios-l">Priority</span>' + [...PRIOS, { key: '', label: 'None' }].map((p) =>
+      `<button data-prio="${p.key}" class="${cur !== undefined && (cur || '') === p.key ? 'on' : ''}">${p.key ? `<span class="dot pd-${p.key}"></span>` : ''}${p.label}</button>`).join('') + '</div>';
+  }
+  const prioBadge = (n) => `<span class="tm-prio pd-${n.priority}" title="Priority: ${prioLabel(n.priority)}">${prioLabel(n.priority)}</span>`;
   function kindControl(l) {
     if (isVia(l)) return '<span class="tm-ltag" style="--c:var(--tm-worm)">via</span>';
     return `<select data-kind="${esc(l.id)}" class="dropdown">` + KINDS.map((k) =>
@@ -1593,6 +2032,7 @@ function mountThoughtmap(view) {
       const common = ns.every((x) => x.status === ns[0].status) ? ns[0] : { status: null };
       el.innerHTML = `<h4>${ns.length} thoughts selected</h4>
         ${statusButtons(common)}
+        ${prioButtons(ns.every((x) => x.priority === ns[0].priority) ? ns[0].priority : undefined)}
         <div class="tm-row"><button data-act="sel-menu" class="mod-cta">Move to…</button><button data-act="sel-clear">Clear</button></div>
         <ul class="tm-sel-list">${ns.map((x) => `<li data-goto="${esc(x.id)}"><span class="sdot sd-${x.status}"></span>${esc(snip(x.text, 40))}</li>`).join('')}</ul>
         <div class="tm-empty-note">Drag one to move them all, drop into a frame to move them into that sublayer, or right-click for options. Ctrl+click adds or removes.</div>`;
@@ -1610,8 +2050,10 @@ function mountThoughtmap(view) {
     el.innerHTML = `<h4>Thought <button class="tm-open" data-act="open" title="Open the note (O)">Open note</button></h4>
       <div class="tm-ins-text">${esc(snip(n.text, 220))}</div>
       ${statusButtons(n)}
+      ${prioButtons(n.priority)}
       ${n.status === 'dead' ? `<div class="tm-row"><input type="text" data-reason="${esc(n.id)}" placeholder="Why was this a dead end?" value="${esc(n.reason)}"></div>` : ''}
       ${n.virtual ? `<div class="tm-row tm-placed-row"><span>Placed here · lives in <b>${esc(homeOf(n))}</b></span><button data-act="unplace">Take off layer</button></div>` : ''}
+      ${webLinks(n.text).length ? `<div class="tm-weblinks">${webLinks(n.text).map((u) => `<div class="tm-weblink"><span class="u" title="${esc(u)}">🌐 ${esc(shortUrl(u))}</span><button data-web-open="${esc(u)}">Open</button><button data-web-copy="${esc(u)}">Copy</button></div>`).join('')}</div>` : ''}
       <div class="tm-meta">${esc(realOf(n.id))}<br>Created ${fmt(n.created)} · touched ${ago(n.touched)} ago${n.tangent ? ' · tangent' : ''}${n.placed ? '' : ' · no position yet: drag it to save one'}</div>
       <h4>Links</h4>
       ${items ? `<ul class="tm-links">${items}</ul>` : '<div class="tm-empty-note">None yet. <kbd>S</kbd> strong · <kbd>L</kbd> loose · <kbd>W</kbd> wormhole · <kbd>V</kbd> via</div>'}
@@ -1696,7 +2138,7 @@ function mountThoughtmap(view) {
   const ctxEls = new Map();
   let ctxRaf = 0;
   function scheduleContext() {
-    if (ctxRaf || ui.tab !== 'view') return;
+    if (ctxRaf || restTimer || ui.tab !== 'view') return;
     ctxRaf = requestAnimationFrame(() => { ctxRaf = 0; if (ui.tab === 'view' && ui.cam) renderContext(); });
   }
   function resetContext() {
@@ -1838,6 +2280,10 @@ function mountThoughtmap(view) {
     const t = Date.now();
     const d = { id, draft: true, text: '', status: 'active', reason: '', created: t, touched: t, tangent: false, placed: true, parent: null, ...props };
     d.x = Math.round(d.x); d.y = Math.round(d.y);
+    if (autoAlign() && d.layer) {
+      const p = freeSpot(d.x, d.y, 240, 44, obstacles(d.layer, new Set()));
+      if (p) { d.x = p.x; d.y = p.y; }
+    }
     drafts.set(id, d);
     model.nodes[id] = d;
     startEdit(id, placeholder);
@@ -2040,8 +2486,13 @@ function mountThoughtmap(view) {
       model.nodes[path] = { ...n, id: path, draft: false, text: text.trim(), name: path.split('/').pop().replace(/\.md$/, '') };
       ui.sel = path;
       render();
+      const made = model.nodes[path];
+      if (autoAlign()) {
+        const z = size(path), p = freeSpot(made.x, made.y, z.w, z.h, obstacles(n.layer, new Set([path])));
+        if (p && (p.x !== made.x || p.y !== made.y)) { made.x = p.x; made.y = p.y; render(); }
+      }
       try {
-        await createThought({ path, layer: n.layer, parent: n.parent, x: n.x, y: n.y, text });
+        await createThought({ path, layer: n.layer, parent: n.parent, x: made.x, y: made.y, text });
         if (n.viaFrom) await writeLink(n.viaFrom, path, 'wormhole');
       } catch (err) {
         new Notice('Could not create the note: ' + err.message);
@@ -2085,7 +2536,8 @@ function mountThoughtmap(view) {
     if (text && text.trim()) {
       const has = id && model.nodes[id] && !model.nodes[id].draft;
       const at = has ? childSlot(id) : viewCenter();
-      await createThought({ layer: has ? model.nodes[id].layer : ui.layer, parent: has ? id : null, x: at.x, y: at.y, text, status: 'todo', tangent: true });
+      const tp = await createThought({ layer: has ? model.nodes[id].layer : ui.layer, parent: has ? id : null, x: at.x, y: at.y, text, status: 'todo', tangent: true });
+      alignSoon([tp]);
       toast('Tangent saved in Open loops');
     }
     if (resumeEdit && id) startEdit(id);
@@ -2111,6 +2563,23 @@ function mountThoughtmap(view) {
       });
     }
     viewport.focus();
+  }
+  // Priority is kept in the note itself (tm-priority), so every card of the note shows it.
+  async function setPriority(ids, prio) {
+    const paths = [...new Set(ids.filter((id) => model.nodes[id] && !model.nodes[id].draft).map(realOf))];
+    for (const path of paths) for (const id of cardsOf(path)) model.nodes[id].priority = prio;
+    if (model.notes) for (const path of paths) if (model.notes[path]) model.notes[path].priority = prio;
+    render();
+    await Promise.all(paths.map((path) => writeFm(path, (x) => { if (prio) x['tm-priority'] = prio; else delete x['tm-priority']; })));
+  }
+  function prioMenu(ids, evt) {
+    const ns = ids.map((id) => model.nodes[id]).filter(Boolean);
+    const cur = ns.length && ns.every((n) => n.priority === ns[0].priority) ? ns[0].priority : undefined;
+    const menu = new Menu();
+    for (const p of [...PRIOS, { key: null, label: 'None (undefined)' }]) {
+      menu.addItem((i) => i.setTitle(p.label).setChecked(cur !== undefined && cur === p.key).onClick(() => setPriority(ids, p.key)));
+    }
+    menu.showAtPosition({ x: evt.clientX, y: evt.clientY });
   }
   async function setStatus(id, status) {
     const n = model.nodes[id];
@@ -2296,6 +2765,13 @@ function mountThoughtmap(view) {
     menu.addItem((i) => i.setTitle(`Move ${what} to another layer…`).setIcon('folder-tree').onClick(() => pickLayerFor(ids)));
     menu.addSeparator();
     if (ids.length === 1) menu.addItem((i) => i.setTitle('Open note').setIcon('file-text').onClick(() => openNote(ids[0])));
+    const urls = ids.length === 1 ? webLinks(model.nodes[ids[0]].text) : [];
+    for (const u of urls.slice(0, 5)) menu.addItem((i) => i.setTitle(`Open ${shortUrl(u)} in browser`).setIcon('globe').onClick(() => openWeb(u)));
+    if (urls.length) menu.addItem((i) => i.setTitle(urls.length > 1 ? `Copy the ${urls.length} links` : 'Copy link address').setIcon('link').onClick(() => copyText(urls.join('\n'), urls.length > 1 ? 'the links' : 'the link')));
+    menu.addItem((i) => i.setTitle(ids.length > 1 ? `Copy the text of ${ids.length} notes` : 'Copy note text').setIcon('copy').onClick(() => copyNotes(ids)));
+    favItem(menu, [...new Set(ids.map((id) => notePath(model.nodes[id])))]);
+    menu.addItem((i) => i.setTitle(ids.length > 1 ? `Priority of ${ids.length} notes…` : 'Priority…').setIcon('flag').onClick(() => setTimeout(() => prioMenu(ids, evt), 0)));
+    menu.addItem((i) => i.setTitle(ids.length > 1 ? `Align ${ids.length} cards (grid, no overlaps)` : 'Align this card (grid, no overlaps)').setIcon('layout-grid').onClick(() => alignCards(from, ids)));
     if (ids.length > 1) menu.addItem((i) => i.setTitle('Clear selection').setIcon('x').onClick(() => { ui.multi.clear(); render(); }));
     const virt = ids.filter((id) => model.nodes[id].virtual), real = ids.filter((id) => !model.nodes[id].virtual);
     if (real.length) menu.addItem((i) => i.setTitle(real.length > 1 ? `Convert ${real.length} notes to virtual (move their files elsewhere)…` : 'Convert to virtual (move its file elsewhere)…').setIcon('map-pin').onClick(() => pickHomeFor(real)));
@@ -2482,6 +2958,7 @@ function mountThoughtmap(view) {
     const ctrl = e.ctrlKey || e.metaKey;
     const take = () => { e.preventDefault(); e.stopPropagation(); };
     if (ctrl && k.toLowerCase() === 'k') { take(); openPicker('jump'); return; }
+    if (ctrl && !e.shiftKey && k.toLowerCase() === 'c' && selection().length && !String(window.getSelection() || '')) { take(); copyNotes(selection()); return; }
     if (ctrl && k.toLowerCase() === 'a') {
       take();
       ui.multi = new Set(nodesIn().filter((n) => !n.draft).map((n) => n.id));
@@ -2509,6 +2986,12 @@ function mountThoughtmap(view) {
       case 'w': case 'W': take(); openPicker('wormhole'); break;
       case 'v': case 'V': take(); openPicker('via'); break;
       case 'o': case 'O': take(); openNote(ui.sel); break;
+      case 'g': case 'G': {
+        take();
+        const el = ui.sel && nodesEl.querySelector(`[data-id="${CSS.escape(ui.sel)}"]`), r = el && el.getBoundingClientRect();
+        if (ui.sel) openWebOf(ui.sel, r ? { x: r.left, y: r.bottom } : { x: 200, y: 200 });
+        break;
+      }
       case '[': take(); cycleLayer(-1); break;
       case ']': take(); cycleLayer(1); break;
       case 'u': case 'U': take(); exitLayer(true); break;
@@ -2518,6 +3001,7 @@ function mountThoughtmap(view) {
       case '+': case '=': { take(); const r = viewport.getBoundingClientRect(); zoomAt(1.2, r.left + r.width / 2, r.top + r.height / 2); break; }
       case '-': case '_': { take(); const r = viewport.getBoundingClientRect(); zoomAt(1 / 1.2, r.left + r.width / 2, r.top + r.height / 2); break; }
       case 'Delete': case 'Backspace': take(); deleteSelected(); break;
+      case 'b': case 'B': take(); toggleSide(); break;
       case '?': take(); new HelpModal(app).open(); break;
     }
   }, { capture: true });
@@ -2577,12 +3061,7 @@ function mountThoughtmap(view) {
       if (!moved || !dp) return;
       const tl = tabEl ? tabEl.dataset.layer : target ? target.layer : outside ? outer.layer : ui.layer;
       if (tl === srcLayer || !model.layers[tl]) {
-        const moves = ids.map((i) => ({ id: i, ...dp[i] }));
-        for (const m of moves) { const n = model.nodes[m.id]; if (n) { n.x = m.x; n.y = m.y; n.placed = true; } }
-        render();
-        const virt = moves.filter((m) => model.nodes[m.id] && model.nodes[m.id].virtual);
-        if (virt.length) await writePlacements(srcLayer, virt.map((m) => ({ path: model.nodes[m.id].ref, x: m.x, y: m.y })));
-        for (const m of moves) if (!virt.includes(m)) await writeFm(m.id, (x) => { x['tm-x'] = m.x; x['tm-y'] = m.y; }, false);
+        await savePos(srcLayer, ids.map((i) => ({ id: i, ...dp[i] })));
         return;
       }
       // Keep the cards where they were dropped, in the target layer's coordinates.
@@ -2629,9 +3108,11 @@ function mountThoughtmap(view) {
       await pause(250);
     }
     setTimeout(() => moved.forEach(shortenLinks), 600);
+    const arrived = moved.map((f) => f.path);
     if (failed) new Notice(`Could not move ${failed} note${failed > 1 ? 's' : ''}`);
     else toast(`Moved ${moves.length > 1 ? moves.length + ' notes' : 'note'} to ${layerPath(layer)}`);
     refreshSoon();
+    return arrived;
   }
   // Obsidian may rewrite a moved note's own links as full paths; use plain note names where they are unique.
   async function shortenLinks(f) {
@@ -2649,7 +3130,178 @@ function mountThoughtmap(view) {
       for (const k of keys) if (x[k] != null) x[k] = Array.isArray(x[k]) ? x[k].map(fix) : fix(x[k]);
     });
   }
+  // Put frame cid (drawn in layer pid) into layer tl. A sublayer's folder moves into tl's folder;
+  // a virtual sublayer only changes the layer it appears in. at = wanted top-left corner in tl's coordinates.
+  async function moveFrame(cid, pid, tl, at, old) {
+    const L = model.layers[cid], fr = L.frames[pid], name = L.name;
+    const b = contentBox(cid, 1), k = fr.k;
+    const r0 = frameRect(cid, { x: 0, y: 0, k }, 1);
+    // Below anything already there.
+    const boxes = [
+      ...Object.values(model.nodes).filter((n) => n.layer === tl).map((n) => ({ x: n.x, y: n.y, ...size(n.id) })),
+      ...framesIn(tl).filter((f) => f.L.id !== cid).map((f) => frameRect(f.L.id, f.fr, 1)),
+    ];
+    let y = at.y;
+    for (let i = 0; i <= boxes.length; i++) {
+      const hit = boxes.find((q) => at.x < q.x + q.w && q.x < at.x + r0.w && y < q.y + q.h && q.y < y + r0.h);
+      if (!hit) break;
+      y = hit.y + hit.h + 16;
+    }
+    const nf = { x: Math.round(at.x - r0.x), y: Math.round(y - r0.y), k };
+    const lf = fileOf(cid + '/_layer.md');
+    const before = fmList((lf instanceof TFile && app.metadataCache.getFileCache(lf)?.frontmatter || {})['tm-also-in']);
+    const without = (x, ...ids) => fmList(x['tm-also-in']).filter((e) => !ids.some((id) => absPath(relOf(e)) === id));
+    if (fr.linked) {
+      const home = L.parent === tl; // onto the layer where the folder really is: the virtual frame just goes away
+      await writeLayerFm(cid, (x) => { x['tm-also-in'] = [...without(x, pid, tl), ...(home ? [] : [`${relPath(tl)} :: ${frameStr(nf)}`])]; });
+      refreshSoon();
+      undoToast(`“${name}” now appears in ${layerPath(tl)}. Its folder stays where it is.`, async () => {
+        await writeLayerFm(cid, (x) => { x['tm-also-in'] = before; });
+        refreshSoon();
+      });
+      return;
+    }
+    const folder = fileOf(cid), to = normalizePath(`${tl}/${name}`);
+    if (!(folder instanceof TFolder) || !(fileOf(tl) instanceof TFolder)) { refreshSoon(); return; }
+    if (fileOf(tl).children.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
+      new Notice(`${layerPath(tl)} already has a folder “${name}”. Rename one of them first.`);
+      refreshSoon();
+      return;
+    }
+    const where = layerPath(tl), was = layerPath(pid);
+    const move = async (path, frame) => {
+      await writeLayerFm(folder.path, (x) => { x['tm-frame'] = frameStr(frame); });
+      const from = folder.path;
+      try { await app.fileManager.renameFile(folder, path); }
+      catch (err) { console.error('Thoughtmap: could not move folder', from, err); }
+      if (folder.path === path) return true;
+      await writeLayerFm(folder.path, (x) => { x['tm-frame'] = frameStr(frame === nf ? old : nf); });
+      new Notice(`Could not move “${name}”. It stays where it was.`);
+      refreshSoon();
+      return false;
+    };
+    if (!(await move(to, nf))) return;
+    // It is a real sublayer there now, so a virtual frame in the same layer is not needed.
+    if (before.some((e) => absPath(relOf(e)) === tl)) await writeLayerFm(to, (x) => { x['tm-also-in'] = without(x, tl); });
+    refreshSoon();
+    undoToast(`Moved “${name}” into ${where}`, async () => {
+      if (fileOf(cid)) { new Notice(`${was} has a folder “${name}” again, so it cannot go back.`); return; }
+      if (!(await move(cid, old))) return;
+      if (before.some((e) => absPath(relOf(e)) === tl)) await writeLayerFm(cid, (x) => { x['tm-also-in'] = before; });
+      refreshSoon();
+      toast(`“${name}” is back in ${was}`);
+    });
+  }
+  function undoToast(msg, undo) {
+    const n = new Notice(msg, 10000);
+    const b = n.noticeEl.createEl('button', { text: 'Undo', cls: 'tm-undo' });
+    b.addEventListener('click', (e) => { e.stopPropagation(); n.hide(); undo(); });
+  }
+
+  /* ---------- aligning cards: on a grid, never on top of each other, close to where they were ---------- */
+  const GRID = 20, GAP = 16, REACH = 800;
+  const snap = (v) => Math.round(v / GRID) * GRID;
+  const autoAlign = () => S.autoAlign !== false;
+  // Boxes on layer lid that cards keep clear of: its sublayer frames and its cards (except the ids in skip).
+  function obstacles(lid, skip) {
+    const out = [];
+    for (const n of Object.values(model.nodes)) {
+      if (n.layer !== lid || n.draft || skip.has(n.id)) continue;
+      const z = size(n.id);
+      out.push({ x: n.x, y: n.y, w: z.w, h: z.h });
+    }
+    for (const { L, fr } of framesIn(lid)) out.push(frameRect(L.id, fr, 1));
+    return out;
+  }
+  const clashes = (x, y, w, h, b) => x < b.x + b.w + GAP && b.x < x + w + GAP && y < b.y + b.h + GAP && b.y < y + h + GAP;
+  // The free grid spot closest to (x, y) for a w×h card; a step of one card width costs as much as one card height.
+  // null when there is none within REACH.
+  function freeSpot(x, y, w, h, boxes) {
+    const hit = (px, py) => boxes.some((b) => clashes(px, py, w, h, b));
+    const x0 = snap(x), y0 = snap(y);
+    if (!hit(x0, y0)) return { x: x0, y: y0 };
+    const steps = Math.ceil(REACH / GRID), cand = [];
+    for (let i = -steps; i <= steps; i++) {
+      for (let j = -steps; j <= steps; j++) {
+        if (!i && !j) continue;
+        const px = x0 + i * GRID, py = y0 + j * GRID;
+        if (Math.hypot(px - x, py - y) > REACH) continue;
+        cand.push({ px, py, c: ((px - x) / (w + GAP)) ** 2 + ((py - y) / (h + GAP)) ** 2 });
+      }
+    }
+    cand.sort((a, b) => a.c - b.c);
+    const best = cand.find((p) => !hit(p.px, p.py));
+    return best ? { x: best.px, y: best.py } : null;
+  }
+  // Save card positions: real notes in their own properties, virtual cards in the layer's _layer.md.
+  // unset: the note had no position before (an undo takes it away again).
+  async function savePos(lid, moves) {
+    const until = Date.now() + 6000;
+    for (const m of moves) {
+      const n = model.nodes[m.id];
+      if (!n) continue;
+      n.x = m.x; n.y = m.y; n.placed = !m.unset;
+      pendingPos.set(m.id, { x: m.x, y: m.y, unset: !!m.unset, until });
+    }
+    render();
+    const virt = moves.filter((m) => model.nodes[m.id] && model.nodes[m.id].virtual);
+    const real = moves.filter((m) => model.nodes[m.id] && !virt.includes(m));
+    // Different files, so they can be written at the same time.
+    await Promise.all([
+      virt.length ? writePlacements(lid, virt.map((m) => ({ path: model.nodes[m.id].ref, x: m.unset ? null : m.x, y: m.y }))) : null,
+      ...real.map((m) => writeFm(m.id, (x) => { if (m.unset) { delete x['tm-x']; delete x['tm-y']; } else { x['tm-x'] = m.x; x['tm-y'] = m.y; } }, false)),
+    ]);
+  }
+  // Align cards of layer lid (ids: only these, the others stay put; none: every card).
+  // Cards that are clear after snapping to the grid stay there; the others move to the nearest free spot,
+  // top to bottom. Cards keep clear of the layer's sublayer frames too.
+  async function alignCards(lid, ids = null, quiet = false) {
+    const all = Object.values(model.nodes).filter((n) => n.layer === lid && !n.draft);
+    const pick = new Set(ids ? ids.filter((id) => model.nodes[id] && model.nodes[id].layer === lid) : all.map((n) => n.id));
+    if (!pick.size) return 0;
+    const boxes = obstacles(lid, pick);
+    const cards = all.filter((n) => pick.has(n.id)).map((n) => {
+      const z = size(n.id);
+      return { n, x: snap(n.x), y: snap(n.y), w: z.w, h: z.h };
+    }).sort((a, b) => a.n.y - b.n.y || a.n.x - b.n.x);
+    const busy = (c) => boxes.some((b) => clashes(c.x, c.y, c.w, c.h, b)) ||
+      cards.some((o) => o !== c && clashes(c.x, c.y, c.w, c.h, o));
+    const clear = cards.filter((c) => !busy(c));
+    const rest = cards.filter((c) => !clear.includes(c));
+    for (const c of clear) boxes.push(c);
+    let stuck = 0;
+    for (const c of rest) {
+      const p = freeSpot(c.n.x, c.n.y, c.w, c.h, boxes);
+      if (p) { c.x = p.x; c.y = p.y; } else { c.x = c.n.x; c.y = c.n.y; stuck++; }
+      boxes.push(c);
+    }
+    const moved = cards.filter((c) => c.x !== c.n.x || c.y !== c.n.y || !c.n.placed);
+    if (!moved.length) { if (!quiet) toast(stuck ? 'No free space nearby' : 'Already aligned'); return 0; }
+    const before = moved.map((c) => ({ id: c.n.id, x: c.n.x, y: c.n.y, unset: !c.n.placed }));
+    await savePos(lid, moved.map((c) => ({ id: c.n.id, x: c.x, y: c.y })));
+    if (!quiet) {
+      const msg = `Aligned ${moved.length > 1 ? moved.length + ' cards' : '1 card'}` + (stuck ? ` · ${stuck} had no free space nearby and stayed` : '');
+      undoToast(msg, () => savePos(lid, before.filter((b) => model.nodes[b.id])));
+    }
+    return moved.length;
+  }
+  // New cards (placed notes, tangents, notes moved here) are aligned once they are drawn and have a size.
+  const alignQueue = new Map(); // card id → until when it may still be aligned
+  function alignSoon(ids) {
+    if (!autoAlign()) return;
+    for (const id of ids) alignQueue.set(id, Date.now() + 8000);
+  }
+  function runAlignQueue() {
+    const t = Date.now(), now = [];
+    for (const [id, until] of alignQueue) {
+      if (until < t) { alignQueue.delete(id); continue; }
+      const n = model.nodes[id];
+      if (n && !n.draft && n.layer === ui.layer && sizes[id]) { now.push(id); alignQueue.delete(id); }
+    }
+    if (now.length) alignCards(ui.layer, now, true);
+  }
   // Move a frame by its header, or scale it by its corner (top-left corner stays put).
+  // Dropped with the mouse over another frame, it goes into that layer; a frame inside a frame can be dragged out.
   function startFrameDrag(e, el, scaling) {
     const cid = el.dataset.frame, pid = el.dataset.in;
     const fr = model.layers[cid] && model.layers[cid].frames[pid];
@@ -2661,7 +3313,17 @@ function mountThoughtmap(view) {
     const o = { x: fr.x, y: fr.y, k: fr.k };
     const r0 = frameRect(cid, fr, depth);
     const b = contentBox(cid, depth);
-    let moved = false;
+    // Frames it can be dropped into, as they were when the drag began (its own sublayers are left out).
+    const targets = frameEntries.filter((t) => !isInside(t.layer, cid) && !el.contains(t.el));
+    const targetAt = (p) => targets.reduce((best, t) => {
+      const r = t.rect;
+      return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h && (!best || t.depth >= best.depth) ? t : best;
+    }, null);
+    let moved = false, target = null;
+    const clearMarks = () => {
+      framesEl.querySelectorAll('.tm-frame.drop').forEach((x) => x.classList.remove('drop'));
+      viewport.classList.remove('drop-main');
+    };
     const mm = (ev) => {
       const p = toWorld(ev.clientX, ev.clientY);
       const dx = (p.x - start.x) / PM.k, dy = (p.y - start.y) / PM.k;
@@ -2672,14 +3334,38 @@ function mountThoughtmap(view) {
         if (b) { fr.x = r0.x + FRAME_PAD - b.x1 * fr.k; fr.y = r0.y + FRAME_PAD + FRAME_HEAD - b.y1 * fr.k; }
       } else {
         fr.x = Math.round(o.x + dx); fr.y = Math.round(o.y + dy);
+        el.classList.add('lifting');
+        target = targetAt(p);
+        clearMarks();
+        if (target && target.layer !== pid) target.el.classList.add('drop');
+        else if (!target && pid !== ui.layer) viewport.classList.add('drop-main');
+        // Inside another frame only this frame moves, so the one around it does not grow along with it.
+        if (pe) {
+          pe.el.classList.add('lifting');
+          el.style.left = r0.x + dx + 'px'; el.style.top = r0.y + dy + 'px';
+          return;
+        }
       }
       layoutAll();
       renderEdges();
     };
-    const mu = async () => {
+    const mu = async (ev) => {
       window.removeEventListener('mousemove', mm);
       viewport.classList.remove('panning');
+      el.classList.remove('lifting');
+      if (pe) pe.el.classList.remove('lifting');
+      clearMarks();
       if (!moved) return;
+      const tl = scaling ? pid : target ? target.layer : ui.layer;
+      if (tl !== pid && model.layers[tl] && model.layers[cid]) {
+        // Keep the header under the mouse.
+        const p = toWorld(ev.clientX, ev.clientY), T = target ? target.M : IDM;
+        const at = { x: (p.x - T.fx) / T.k - ((start.x - PM.fx) / PM.k - r0.x), y: (p.y - T.fy) / T.k - ((start.y - PM.fy) / PM.k - r0.y) };
+        Object.assign(fr, o);
+        render();
+        await moveFrame(cid, pid, tl, at, o);
+        return;
+      }
       render();
       await saveFrame(cid, pid);
     };
@@ -2707,9 +3393,12 @@ function mountThoughtmap(view) {
     window.addEventListener('mouseup', mu, { once: true });
   }
 
+  // A checkbox on a card (not in the note editor, which handles its own).
+  const taskBox = (e) => (e.target.matches('.tm-node input.task-list-item-checkbox') && !e.target.closest('.tm-note-host') ? e.target : null);
   viewport.addEventListener('mousedown', async (e) => {
     if (e.button !== 0 && e.button !== 1) return;
-    if (e.target.closest('.tm-banner, .tm-empty button, .tm-portal, .tm-via, a.internal-link')) return;
+    if (e.target.closest('.tm-banner, .tm-empty button, .tm-portal, .tm-via, a.internal-link, a.external-link, .tm-web')) return;
+    if (e.button === 0 && taskBox(e)) return;
     const nodeEl = e.target.closest('.tm-node');
     if (e.button === 0 && nodeEl && e.target.closest('.tm-card-resize') && !nodeEl.closest('.tm-frame, .tm-outer')) { startCardResize(e, nodeEl); return; }
     if (ui.editing && nodeEl && nodeEl.dataset.id === ui.editing) return;
@@ -2805,7 +3494,7 @@ function mountThoughtmap(view) {
     window.addEventListener('mouseup', mu, { once: true });
   }
   viewport.addEventListener('dblclick', (e) => {
-    if (!ui.cam || e.target.closest('.tm-banner, .tm-empty button, .tm-portal, .tm-via')) return;
+    if (!ui.cam || e.target.closest('.tm-banner, .tm-empty button, .tm-portal, .tm-via') || taskBox(e)) return;
     const hit = e.target.closest('.tm-hit');
     if (hit) { labelLink(hit.dataset.link); return; }
     const nodeEl = e.target.closest('.tm-node');
@@ -2826,6 +3515,15 @@ function mountThoughtmap(view) {
     const card = e.target.closest('.tm-node');
     if (card && !card.closest('.tm-frame') && model.nodes[card.dataset.id] && !model.nodes[card.dataset.id].draft) {
       e.preventDefault();
+      const wl = e.target.closest('a.external-link');
+      if (wl && /^https?:/i.test(wl.getAttribute('href') || '')) {
+        const u = wl.getAttribute('href'), menu = new Menu();
+        menu.addItem((i) => i.setTitle('Open in browser').setIcon('globe').onClick(() => openWeb(u)));
+        menu.addItem((i) => i.setTitle('Copy link address').setIcon('link').onClick(() => copyText(u, 'the link')));
+        menu.addItem((i) => i.setTitle('Copy note text').setIcon('copy').onClick(() => copyNotes([card.dataset.id])));
+        menu.showAtMouseEvent(e);
+        return;
+      }
       // Right-click outside the selection selects just that thought.
       if (!ui.multi.has(card.dataset.id)) { ui.multi.clear(); ui.sel = card.dataset.id; ui.selLink = null; render(); }
       thoughtMenu(e);
@@ -2840,7 +3538,11 @@ function mountThoughtmap(view) {
       menu.addItem((i) => i.setTitle('New thought here').setIcon('plus').onClick(() => newRoot(at)));
       menu.addItem((i) => i.setTitle('Move an existing note here (moves its file)…').setIcon('folder-input').onClick(() => pickNoteToPlace(at, true)));
       menu.addItem((i) => i.setTitle('Place a virtual note here (its file stays where it is)…').setIcon('map-pin').onClick(() => pickNoteToPlace(at)));
+      menu.addItem((i) => i.setTitle('New sublayer here (a subfolder)…').setIcon('folder-plus').onClick(() => addSublayer(ui.layer, at)));
       menu.addItem((i) => i.setTitle('Add a virtual sublayer here (a folder from elsewhere)…').setIcon('folder-symlink').onClick(() => pickVirtualSublayer(ui.layer, at)));
+      menu.addSeparator();
+      menu.addItem((i) => i.setTitle('Align the cards on this layer (grid, no overlaps)').setIcon('layout-grid').onClick(() => alignCards(ui.layer)));
+      menu.addItem((i) => i.setTitle('Align new cards automatically').setIcon('magnet').setChecked(autoAlign()).onClick(() => { S.autoAlign = !autoAlign(); plugin.saveSoon(); toast(autoAlign() ? 'New cards will be aligned' : 'New cards stay where they are put'); }));
       menu.showAtMouseEvent(e);
       return;
     }
@@ -2852,8 +3554,13 @@ function mountThoughtmap(view) {
     layerMenu(el.dataset.frame, e, { linked: fr && fr.linked, parent: el.dataset.in });
   });
   viewport.addEventListener('click', (e) => {
+    if (taskBox(e)) { e.preventDefault(); toggleTask(e.target); return; }
     const link = e.target.closest('a.internal-link');
     if (link) { e.preventDefault(); app.workspace.openLinkText(link.dataset.href || link.getAttribute('href'), '', 'split'); return; }
+    const web = e.target.closest('a.external-link');
+    if (web) { e.preventDefault(); if (/^https?:/i.test(web.getAttribute('href') || '')) openWeb(web.getAttribute('href')); return; }
+    const wb = e.target.closest('.tm-web');
+    if (wb) { e.preventDefault(); const r = wb.getBoundingClientRect(); openWebOf(wb.closest('.tm-node').dataset.id, { x: r.left, y: r.bottom }); return; }
     const p = e.target.closest('.tm-portal, .tm-via');
     if (!p) return;
     hidePeek();
@@ -2904,19 +3611,24 @@ function mountThoughtmap(view) {
   root.addEventListener('mousedown', (e) => {
     if (noteEd && !noteEd.el.contains(e.target) && !viewport.contains(e.target)) commitEdit();
   }, true);
+  viewport.addEventListener('mousedown', stopGlide, true);
   viewport.addEventListener('wheel', (e) => {
     if (!ui.cam) return;
     // Scrolling inside an open note scrolls the note, not the canvas.
     if (!e.ctrlKey && !e.metaKey && e.target.closest && e.target.closest('.tm-note-host')) return;
     e.preventDefault();
     const unit = e.deltaMode === 1 ? 30 : 1;
-    if (e.ctrlKey || e.metaKey) zoomAt(Math.exp(-e.deltaY * unit * 0.0015), e.clientX, e.clientY);
-    else {
+    cancelAnimationFrame(anim); // the wheel takes over from a flight to a card
+    const step = isWheelStep(e, e.deltaY || e.deltaX);
+    if (!step) stopGlide();
+    if (e.ctrlKey || e.metaKey) {
+      const zoom = -e.deltaY * unit * 0.0015;
+      if (step) glideBy(0, 0, zoom, e.clientX, e.clientY); else zoomAt(Math.exp(zoom), e.clientX, e.clientY);
+    } else {
       // Shift+wheel moves sideways (some systems already report it as deltaX).
       const side = e.shiftKey && !e.deltaX;
-      ui.cam.x -= (side ? e.deltaY : e.deltaX) * unit;
-      if (!side) ui.cam.y -= e.deltaY * unit;
-      applyCam();
+      const dx = -(side ? e.deltaY : e.deltaX) * unit, dy = side ? 0 : -e.deltaY * unit;
+      if (step) glideBy(dx, dy, 0); else { ui.cam.x += dx; ui.cam.y += dy; applyCam(); }
     }
   }, { passive: false });
 
@@ -2942,6 +3654,12 @@ function mountThoughtmap(view) {
     if (tr) { traceTo(tr.dataset.trace); return; }
     const st = e.target.closest('[data-status]');
     if (st && ui.sel) { setStatusMany(selection(), st.dataset.status); return; }
+    const wo = e.target.closest('[data-web-open]');
+    if (wo) { openWeb(wo.dataset.webOpen); return; }
+    const wc = e.target.closest('[data-web-copy]');
+    if (wc) { copyText(wc.dataset.webCopy, 'the link'); return; }
+    const pr = e.target.closest('[data-prio]');
+    if (pr && ui.sel) { setPriority(selection(), pr.dataset.prio || null); return; }
     const del = e.target.closest('[data-del-link]');
     if (del) {
       const l = model.links[del.dataset.delLink];
@@ -2965,6 +3683,7 @@ function mountThoughtmap(view) {
       case 'unplace': if (ui.sel) unplace([ui.sel]); break;
       case 'session': endSession(); break;
       case 'help': new HelpModal(app).open(); break;
+      case 'side': toggleSide(); break;
       case 'example': createExample(); break;
       case 'add-layer': addLayer(); break;
       case 'open-folder': pickFolder(); break;
@@ -3052,13 +3771,15 @@ function mountThoughtmap(view) {
       const stale = (s) => typeof s === 'string' && linkTargets(s).some((t) => (t === oldBase || t === oldNoExt) && !dest(t, g.path));
       const linkStale = keys.some((k) => fmList(fm[k]).some(stale));
       const whyStale = fmList(fm['tm-why']).some((s) => String(s).startsWith(oldBase + ' :: '));
-      if (!linkStale && !whyStale) continue;
+      const notesStale = fmList(fm['tm-notes']).some(stale); // virtual cards: "[[Note]] :: x, y"
+      if (!linkStale && !whyStale && !notesStale) continue;
       const nl = linkTo(file.path, g.path);
       await app.fileManager.processFrontMatter(g, (x) => {
         for (const k of keys) {
           if (x[k] == null) continue;
           x[k] = Array.isArray(x[k]) ? x[k].map((s) => (stale(s) ? nl : s)) : stale(x[k]) ? nl : x[k];
         }
+        if (notesStale) x['tm-notes'] = fmList(x['tm-notes']).map((s) => (stale(s) ? String(s).replace(/\[\[[^\]]*\]\]/, () => nl) : s));
         if (whyStale) x['tm-why'] = fmList(x['tm-why']).map((s) => (String(s).startsWith(oldBase + ' :: ') ? file.basename + String(s).slice(oldBase.length) : s));
       });
     }
@@ -3128,10 +3849,15 @@ function mountThoughtmap(view) {
     },
     openFolder,
     pickFolder,
+    toggleSide,
+    alignLayer() { if (ui.layer) alignCards(ui.layer); },
+    toggleActions() { toggleTool('actions'); },
+    toggleTool() { toggleTool(S.tool || (TOOLS.some((t) => t.id === S.lastTool) ? S.lastTool : TOOLS[0].id)); },
+    renderTool,
     closeCurrent() { const r = mapFor(ui.layer); if (r) closeMap(r); },
     reload() { bodyCache.clear(); mdCache.clear(); S.cams = S.cams || {}; return refresh(); },
-    destroy() { if (noteEd) finishNoteEdit(); hidePeek(); mdComp.unload(); },
-    debug() { return { ui, model, drafts }; },
+    destroy() { stopGlide(); clearTimeout(restTimer); if (noteEd) finishNoteEdit(); hidePeek(); mdComp.unload(); },
+    debug() { return { ui, model, drafts, sizes, S }; },
     // Place notes on the layer that is open now (from the command palette or the file menu).
     place(files) { if (ui.layer) placeFiles(files, ui.layer, viewCenter()); return layerName(ui.layer); },
   };
@@ -3165,6 +3891,13 @@ class ThoughtmapSettings extends PluginSettingTab {
         await this.plugin.saveData(this.plugin.settings);
         this.plugin.reopenViews();
       }));
+    new Setting(containerEl)
+      .setName('Align new cards')
+      .setDesc('New thoughts and notes placed or moved onto a layer snap to a grid and to the nearest free spot, so they never land on top of another card or a frame. Existing cards are aligned only when you ask: right-click the canvas or a card.')
+      .addToggle((t) => t.setValue(this.plugin.settings.autoAlign !== false).onChange(async (v) => {
+        this.plugin.settings.autoAlign = v;
+        await this.plugin.saveData(this.plugin.settings);
+      }));
   }
 }
 
@@ -3173,6 +3906,15 @@ class ThoughtmapPlugin extends Plugin {
     this.settings = Object.assign({}, DEFAULTS, await this.loadData());
     this.settings.cams = this.settings.cams || {};
     this.saveSoon = debounce(() => this.saveData(this.settings), 800, true);
+    // Favorites follow renamed and moved notes and folders, also while no map is open.
+    this.registerEvent(this.app.vault.on('rename', (f, old) => {
+      const mv = (p) => (p === old ? f.path : p && p.startsWith(old + '/') ? f.path + p.slice(old.length) : p);
+      const list = this.settings.favorites || [];
+      if (!list.some((x) => mv(x.path) !== x.path || mv(x.map) !== x.map)) return;
+      for (const x of list) { x.path = mv(x.path); x.map = mv(x.map); }
+      this.saveSoon();
+      for (const l of this.app.workspace.getLeavesOfType(VIEW_TYPE)) if (l.view.tm) l.view.tm.renderTool();
+    }));
     this.registerView(VIEW_TYPE, (leaf) => new ThoughtmapView(leaf, this));
     this.addRibbonIcon('brain-circuit', 'Open Thoughtmap', () => this.activate());
     this.addCommand({ id: 'open', name: 'Open Thoughtmap', callback: () => this.activate() });
@@ -3187,6 +3929,10 @@ class ThoughtmapPlugin extends Plugin {
       },
     });
     this.addCommand({ id: 'open-folder', name: 'Open a folder as a map…', callback: () => this.withMap((tm) => tm.pickFolder()) });
+    this.addCommand({ id: 'toggle-tools', name: 'Show or hide the tool panel (favorites)', callback: () => this.withMap((tm) => tm.toggleTool()) });
+    this.addCommand({ id: 'toggle-panel', name: 'Show or hide the side panel', callback: () => this.withMap((tm) => tm.toggleSide()) });
+    this.addCommand({ id: 'toggle-actions', name: 'Show or hide action items', callback: () => this.withMap((tm) => tm.toggleActions()) });
+    this.addCommand({ id: 'align', name: 'Align the cards on this layer (grid, no overlaps)', callback: () => this.withMap((tm) => tm.alignLayer()) });
     this.addCommand({ id: 'close-map', name: 'Close the current map', callback: () => this.withMap((tm) => tm.closeCurrent()) });
     // File explorer: right-click a folder → open it as a map.
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
