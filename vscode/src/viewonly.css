@@ -1,0 +1,7 @@
+/* Controls that would change notes are left out; the state they show stays. */
+[data-act="session"], [data-act="add-layer"], [data-act="add-sublayer"], [data-act="add-virtual"], [data-act="example"], [data-act="unplace"],
+.tm-card-resize, .tm-frame-corner, [data-del-link], .tm-frame-empty { display: none !important; }
+.tm-statuses button:not(.on), .tm-prios [data-prio=""] { display: none !important; }
+.tm-statuses button, [data-kind], [data-label], [data-reason] { pointer-events: none; }
+.tm-frame-head, .tm-node, .tm-node.mini { cursor: pointer !important; }
+.tm-node .tm-text input.task-list-item-checkbox { cursor: default !important; }

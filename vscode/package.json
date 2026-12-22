@@ -1,0 +1,31 @@
+{
+  "name": "thoughtmap",
+  "displayName": "Thoughtmap (view only)",
+  "description": "A zoomable map of your Markdown notes: folders are layers, notes are cards. View only: it never changes your files.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "license": "UNLICENSED",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Visualization"],
+  "main": "./extension.js",
+  "activationEvents": ["onWebviewPanel:thoughtmap"],
+  "extensionKind": ["workspace"],
+  "capabilities": { "untrustedWorkspaces": { "supported": true }, "virtualWorkspaces": true },
+  "contributes": {
+    "commands": [
+      { "command": "thoughtmap.open", "title": "Open Map", "category": "Thoughtmap" },
+      { "command": "thoughtmap.openFolder", "title": "Open Folder as a Map", "category": "Thoughtmap" },
+      { "command": "thoughtmap.reveal", "title": "Show Note on the Map", "category": "Thoughtmap" }
+    ],
+    "menus": {
+      "explorer/context": [
+        { "command": "thoughtmap.openFolder", "when": "explorerResourceIsFolder", "group": "navigation@90" },
+        { "command": "thoughtmap.reveal", "when": "resourceExtname == .md", "group": "navigation@90" }
+      ],
+      "commandPalette": [
+        { "command": "thoughtmap.openFolder", "when": "false" },
+        { "command": "thoughtmap.reveal", "when": "resourceExtname == .md" }
+      ]
+    }
+  }
+}
