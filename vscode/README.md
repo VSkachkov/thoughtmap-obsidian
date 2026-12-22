@@ -10,6 +10,10 @@ Shows folders of Markdown notes as a zoomable map: folders are layers, subfolder
 
 Press `?` on the map for all keys. If the folder was used with the Obsidian plugin, your tabs and favorites are taken over the first time.
 
+## Try it with the sample
+
+The [repository](https://github.com/VSkachkov/thoughtmap-obsidian/tree/vscode/vscode/sample) has a small made-up set of notes in `vscode/sample`. Open that folder itself in VS Code (not the whole repository) and run **Thoughtmap: Open Map**.
+
 ## What is different from Obsidian
 
 - Nothing can be moved, added, ticked or edited on the map.
